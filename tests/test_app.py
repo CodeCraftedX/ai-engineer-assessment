@@ -1,33 +1,20 @@
 """
 Offline test suite for the Lumen Audio grounded Q&A service.
 
-Covers the 12 scenarios the assessment asks for. Runs with no API key: llm.embed
-and llm.complete are replaced with the deterministic fakes in fake_llm before app
-is imported, so the index is built against the fakes. RELEVANCE_THRESHOLD is set to
-a value calibrated for the fake embedding (production default lives in app.py).
+Covers the 12 assessment scenarios plus the production-hardening paths. Runs with
+no API key — see conftest.py: llm.embed/llm.complete are monkeypatched to
+deterministic fakes and the `client` fixture builds a fresh app via the factory
+with a threshold calibrated for the fake embedding.
 """
 
-import os
-
 import numpy as np
-
-import fake_llm
-import llm
-
-llm.embed = fake_llm.fake_embed
-llm.complete = fake_llm.fake_complete
-os.environ["RELEVANCE_THRESHOLD"] = "0.12"
-
 import pytest
 
-import app as app_module
-import rag
-
-
-@pytest.fixture
-def client():
-    app_module.app.config["TESTING"] = True
-    return app_module.app.test_client()
+import fake_llm
+import lumen_qa.kb as kb
+import lumen_qa.llm as llm
+import lumen_qa.rag as rag
+from lumen_qa import Config
 
 
 # 1. Health endpoint
@@ -153,10 +140,10 @@ def test_contract_on_refusal(client):
 
 # 12. Source filenames come from retrieved KB metadata
 def test_sources_are_real_kb_filenames(client):
-    kb = {name for name, _ in app_module.DOCUMENTS}
+    known = {name for name, _ in kb.load_documents(Config.from_env().data_dir)}
     r = client.post("/ask", json={"question": "How long is the return window?"})
     for src in r.get_json()["sources"]:
-        assert src in kb
+        assert src in known
 
 
 # --- Production-hardening paths --------------------------------------------
