@@ -120,9 +120,12 @@ committed); full customer questions are not logged by default (could contain PII
 
 ## With more time / to take it to production
 
-- **Model resilience**: timeouts (already set in `llm.py`) + retries with backoff +
-  a circuit breaker; a clear 503 when the provider is down (already degrades, could
-  be richer).
+- **Model resilience**: timeouts + bounded retries with exponential backoff are in
+  `llm.py`; a circuit breaker and provider failover are the next step. Two known
+  tradeoffs of the current synchronous retry: backoff sleeps on the Flask worker
+  thread (adds up to ~1.5s and ties up a worker under load — move to async/a queue),
+  and a retried-after-timeout POST can double-submit (harmless here — embeddings/
+  completions have no side effects — but add idempotency keys if that changes).
 - **Evaluation harness**: the labelled retrieval/grounding set above, run in CI, to
   regression-test the threshold and prompt on every change.
 - **Grounding verifier**: optional second pass (NLI/LLM-judge) that every sentence is
