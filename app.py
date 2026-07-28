@@ -10,11 +10,13 @@ The index is built once at startup and is read-only afterwards, so request
 handling touches no mutable shared state (see DECISIONS.md, race conditions).
 """
 
+import hashlib
 import logging
 import os
 import threading
 import time
 from collections import deque
+from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
 
@@ -36,6 +38,9 @@ TOP_K = int(os.environ.get("TOP_K", "3"))
 CITATION_RATIO = float(os.environ.get("CITATION_RATIO", "0.85"))
 MAX_QUESTION_CHARS = int(os.environ.get("MAX_QUESTION_CHARS", "2000"))
 RATE_LIMIT_PER_MIN = int(os.environ.get("RATE_LIMIT_PER_MIN", "60"))
+MAX_CONTEXT_CHARS = int(os.environ.get("MAX_CONTEXT_CHARS", str(rag.DEFAULT_MAX_CONTEXT_CHARS)))
+MAX_CHUNK_CHARS = int(os.environ.get("MAX_CHUNK_CHARS", str(rag.DEFAULT_MAX_CHUNK_CHARS)))
+CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", str(rag.DEFAULT_CHUNK_OVERLAP)))
 
 app = Flask(__name__)
 # Reject oversized bodies before we read them into memory (defense in depth).
@@ -54,13 +59,23 @@ def load_documents():
 
 
 DOCUMENTS = load_documents()
+# Valid citation targets: sources may ONLY be real KB filenames (defence against
+# a citation ever escaping the known set — see /ask).
+KNOWN_SOURCES = {name for name, _ in DOCUMENTS}
+# Fingerprint the KB so staleness is observable at /health: if the docs on disk
+# change, this hash changes, signalling the running index is stale until restart.
+KB_FINGERPRINT = hashlib.sha256(
+    "\n".join(f"{name}:{text}" for name, text in sorted(DOCUMENTS)).encode("utf-8")
+).hexdigest()[:12]
 
 # Build the index once at startup. If the embedding service is unreachable (e.g.
 # no API key), keep serving /health and return a clean 503 from /ask rather than
 # crashing the worker.
 INDEX: rag.Index | None
+INDEX_BUILT_AT: str | None = None
 try:
-    INDEX = rag.build_index(DOCUMENTS, llm.embed)
+    INDEX = rag.build_index(DOCUMENTS, llm.embed, MAX_CHUNK_CHARS, CHUNK_OVERLAP)
+    INDEX_BUILT_AT = datetime.now(timezone.utc).isoformat()
     log.info("Indexed %d chunks from %d documents", len(INDEX.chunks), len(DOCUMENTS))
 except Exception:
     INDEX = None
@@ -103,8 +118,18 @@ limiter = RateLimiter(RATE_LIMIT_PER_MIN)
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "documents_loaded": len(DOCUMENTS),
-                    "index_ready": INDEX is not None})
+    # Surface index/KB provenance so staleness and embedding drift are observable
+    # by ops (no secrets — model *name* only, never the key).
+    return jsonify({
+        "ok": True,
+        "index_ready": INDEX is not None,
+        "documents_loaded": len(DOCUMENTS),
+        "chunks_indexed": len(INDEX.chunks) if INDEX is not None else 0,
+        "embed_model": llm.EMBED_MODEL,
+        "embedding_dim": INDEX.dim if INDEX is not None else 0,
+        "kb_fingerprint": KB_FINGERPRINT,
+        "index_built_at": INDEX_BUILT_AT,
+    })
 
 
 @app.route("/ask", methods=["POST"])
@@ -133,15 +158,26 @@ def ask():
         return _err(503, "The service is temporarily unavailable. Please try again later.")
 
     # --- Retrieve + guardrail + grounded generation -------------------------
+    started = time.monotonic()
     try:
         answer, sources = rag.answer_question(
             question, INDEX, llm.embed, llm.complete,
             threshold=RELEVANCE_THRESHOLD, top_k=TOP_K, citation_ratio=CITATION_RATIO,
+            max_context_chars=MAX_CONTEXT_CHARS,
         )
     except Exception:
         # Never leak provider errors / stack traces / secrets to the client.
         log.exception("answer_question failed")
         return _err(503, "The service is temporarily unavailable. Please try again later.")
+
+    # Defence in depth: a citation may ONLY be a real KB filename. Sources are
+    # already metadata-derived, so this should never drop anything — but it makes
+    # a fabricated/renamed source impossible by construction.
+    sources = [s for s in sources if s in KNOWN_SOURCES]
+
+    # Observe latency without logging the (possibly sensitive) question text.
+    elapsed_ms = (time.monotonic() - started) * 1000
+    log.info("ask served in %.0fms (sources=%d)", elapsed_ms, len(sources))
 
     return jsonify({"answer": answer, "sources": sources})
 
