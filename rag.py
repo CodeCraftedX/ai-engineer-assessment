@@ -25,6 +25,13 @@ REFUSAL = (
 # question. It's an internal control signal, never shown to the customer.
 _INSUFFICIENT = "INSUFFICIENT_CONTEXT"
 
+# Chunking / context defaults. Kept generous — the Lumen docs are tiny, but these
+# bound behaviour for larger docs so a single huge chunk can't blow the embedding
+# input or the model's context window.
+DEFAULT_MAX_CHUNK_CHARS = 1200
+DEFAULT_CHUNK_OVERLAP = 150
+DEFAULT_MAX_CONTEXT_CHARS = 6000
+
 _SYSTEM_PROMPT = f"""You are Lumen Audio's customer-policy assistant.
 
 You answer ONLY from the policy context the application gives you in the user
@@ -57,11 +64,23 @@ class Index:
     chunks: tuple[Chunk, ...]
     matrix: np.ndarray  # shape (n_chunks, dim), each row unit-norm
 
+    @property
+    def dim(self) -> int:
+        return int(self.matrix.shape[1]) if self.matrix.ndim == 2 and self.matrix.size else 0
+
     def search(self, query_vec: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]:
         """Return up to top_k (chunk, cosine_similarity) pairs, best first."""
         if len(self.chunks) == 0:
             return []
         q = _normalise(np.asarray(query_vec, dtype=np.float32))
+        # Embedding-drift guard: a query embedded by a different model/dimension
+        # than the index would silently produce garbage scores. Fail loud instead
+        # (the caller turns this into a clean 503, never a wrong answer).
+        if q.shape[0] != self.dim:
+            raise ValueError(
+                f"query embedding dim {q.shape[0]} != index dim {self.dim}; "
+                "embedding model likely changed — rebuild the index"
+            )
         scores = self.matrix @ q  # cosine sim, since both sides are unit-norm
         order = np.argsort(-scores)[:top_k]
         return [(self.chunks[i], float(scores[i])) for i in order]
@@ -72,15 +91,32 @@ def _normalise(v: np.ndarray) -> np.ndarray:
     return v / norm if norm else v
 
 
-def chunk_documents(documents: list[tuple[str, str]]) -> list[Chunk]:
-    """Split each (filename, text) into paragraph chunks, keeping the source.
+def _windows(text: str, max_chars: int, overlap: int) -> list[str]:
+    """Split text longer than max_chars into overlapping character windows.
 
-    Splits on blank lines and drops the leading markdown heading of each chunk so
-    the embedding sees the policy prose, not the title. The Lumen docs are tiny
-    (one topic per file), so most files yield a single chunk — that's fine and
-    intentional. A paragraph splitter is all these documents need; larger docs
-    would want overlapping windows.
-    ponytail: paragraph-level chunking, revisit if docs grow past a screen.
+    Overlap preserves context across a boundary so a fact split mid-sentence still
+    appears whole in one window. Short text (the common Lumen case) returns as-is.
+    """
+    if len(text) <= max_chars:
+        return [text]
+    step = max(1, max_chars - overlap)
+    out = [text[i:i + max_chars] for i in range(0, len(text), step)]
+    return [w for w in out if w.strip()]
+
+
+def chunk_documents(
+    documents: list[tuple[str, str]],
+    max_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> list[Chunk]:
+    """Split each (filename, text) into chunks, keeping the source filename.
+
+    Paragraph-first (blank-line split), dropping markdown heading lines so the
+    embedding sees policy prose, not titles. Any paragraph over `max_chars` is
+    further split into overlapping windows so no single chunk can overflow the
+    embedding input or dominate the model's context. The Lumen docs are tiny (one
+    topic per file) so each yields a single chunk today — the windowing only kicks
+    in for larger documents.
     """
     chunks: list[Chunk] = []
     for source, text in documents:
@@ -90,13 +126,19 @@ def chunk_documents(documents: list[tuple[str, str]]) -> list[Chunk]:
                 if not line.lstrip().startswith("#")
             ).strip()
             if body:
-                chunks.append(Chunk(source=source, text=body))
+                chunks.extend(Chunk(source=source, text=w)
+                              for w in _windows(body, max_chars, overlap))
     return chunks
 
 
-def build_index(documents: list[tuple[str, str]], embed_fn) -> Index:
+def build_index(
+    documents: list[tuple[str, str]],
+    embed_fn,
+    max_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> Index:
     """Chunk the documents and embed them into an immutable in-memory index."""
-    chunks = chunk_documents(documents)
+    chunks = chunk_documents(documents, max_chars, overlap)
     if not chunks:
         return Index(chunks=(), matrix=np.zeros((0, 0), dtype=np.float32))
     vectors = embed_fn([c.text for c in chunks])
@@ -117,6 +159,7 @@ def answer_question(
     threshold: float,
     top_k: int,
     citation_ratio: float = 0.85,
+    max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
 ) -> tuple[str, list[str]]:
     """Retrieve, apply the relevance guardrail, and generate a grounded answer.
 
@@ -141,6 +184,17 @@ def answer_question(
 
     best = above[0][1]  # hits are sorted best-first
     kept = [(c, s) for c, s in above if s >= best * citation_ratio]
+
+    # Context-overflow guard: cap total context, keeping best-first. Always keep at
+    # least the top chunk so a single oversized chunk can't starve the answer.
+    budget = max_context_chars
+    capped: list[tuple[Chunk, float]] = []
+    for c, s in kept:
+        if capped and len(c.text) > budget:
+            break
+        capped.append((c, s))
+        budget -= len(c.text)
+    kept = capped
 
     user_msg = (
         "Policy context:\n<<<\n"
