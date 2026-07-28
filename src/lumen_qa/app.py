@@ -82,6 +82,11 @@ def create_app(config: Config | None = None) -> Flask:
         index = None
         log.exception("Failed to build index at startup; /ask will return 503")
 
+    # Ready only with a non-empty index: an empty KB (e.g. misresolved data dir)
+    # is "unavailable" (503), not a service that silently refuses everything.
+    def _ready() -> bool:
+        return index is not None and bool(index.chunks)
+
     def _err(status: int, message: str):
         return jsonify({"error": message}), status
 
@@ -91,7 +96,7 @@ def create_app(config: Config | None = None) -> Flask:
         # observable by ops (no secrets — model *name* only, never the key).
         return jsonify({
             "ok": True,
-            "index_ready": index is not None,
+            "index_ready": _ready(),
             "documents_loaded": len(documents),
             "chunks_indexed": len(index.chunks) if index is not None else 0,
             "embed_model": llm.EMBED_MODEL,
@@ -121,7 +126,7 @@ def create_app(config: Config | None = None) -> Flask:
         if not limiter.allow(request.remote_addr or "unknown"):
             return _err(429, "Too many requests. Please slow down.")
 
-        if index is None:
+        if not _ready():
             return _err(503, "The service is temporarily unavailable. Please try again later.")
 
         # --- Retrieve + guardrail + grounded generation ---------------------
