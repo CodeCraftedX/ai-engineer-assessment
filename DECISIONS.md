@@ -4,9 +4,12 @@ Grounded Q&A over the Lumen Audio policy KB. RAG pipeline:
 `validate → embed question → cosine retrieve → relevance guardrail → grounded
 generation → refusal check → sources from retrieval metadata`.
 
-Code map: `rag.py` = retrieval + guardrail + grounding (the real logic, testable
-with no network); `app.py` = thin HTTP controller (validation, rate limit, error
-handling); `llm.py` = the provided embed/complete wrapper, used as-is.
+Code map (`src/lumen_qa/` package): `app.py` = `create_app()` Flask factory — thin
+HTTP controller (validation, rate limit, error handling); `rag.py` = retrieval +
+guardrail + grounding (the real logic, testable with no network); `llm.py` =
+OpenAI-compatible embed/complete wrapper (+ bounded retries); `kb.py` = KB load +
+fingerprint; `config.py` = env-driven `Config` dataclass. Run via `python -m
+lumen_qa`, the `lumen-qa` console script, or `gunicorn wsgi:app`.
 
 ## Assumptions
 
@@ -31,9 +34,12 @@ handling); `llm.py` = the provided embed/complete wrapper, used as-is.
 - **Model/provider.** Kept the provided OpenAI-compatible wrapper (`text-embedding-
   3-small` + `gpt-4o-mini`). Any OpenAI-compatible base URL (OpenAI, Azure, local)
   works via env vars; nothing Lumen-specific is hard-coded.
-- **Chunking.** The six docs are tiny (one topic each), so paragraph-level chunking
-  yields ~one chunk per file — correct and defensible here. A paragraph splitter is
-  all these docs need; larger docs would want overlapping windows.
+- **Chunking.** Paragraph-level split (markdown headings dropped), with any oversized
+  paragraph further split into overlapping windows so no chunk can overflow the
+  embedding input or dominate the model context. The six docs are tiny (one topic
+  each) so each yields a single chunk today; the windowing only engages for larger
+  docs. Overlap is clamped to ≤ half the window so a bad config can't explode a doc
+  into thousands of near-identical chunks.
 
 ## What I built and prioritised
 
@@ -53,8 +59,25 @@ Built in this order (working slice first):
 4. **API hardening**: input validation (400/413), a lightweight per-IP rate limit
    (429), graceful degradation to 503 if the embedding service is down, and error
    handling that never leaks stack traces / provider errors / secrets.
-5. **Tests**: 15 offline tests (deterministic fake embed/complete, no API key) +
+5. **Tests**: 21 offline tests (deterministic fake embed/complete, no API key) +
    the provided smoke test, run against a live server.
+
+Then, beyond the working slice, two follow-on passes:
+
+6. **Production hardening** against common RAG failure modes — each either refuses
+   (safe) or returns 503 (honest), never a confident wrong answer:
+   hallucination (strict prompt + two-gate refusal), retrieval failure (bounded
+   retries + backoff in `llm.py`, clean 503), context overflow (`MAX_CONTEXT_CHARS`
+   budget), chunking (overlap windows), embedding drift (query-vs-index dimension
+   guard → 503, plus `embed_model`/`embedding_dim` at `/health`), citation errors
+   (metadata-derived sources + `KNOWN_SOURCES` allowlist), stale data
+   (`kb_fingerprint` + `index_built_at` at `/health`), latency (timeouts + per-request
+   latency log without the question text), prompt injection (as in 3).
+7. **Packaging / structure**: moved to a `src/lumen_qa` package with a `create_app()`
+   factory (injectable `Config`, per-app read-only index — trivially testable),
+   `pyproject.toml` (deps + tooling + console script), a `tests/` suite with
+   factory fixtures, a `wsgi.py` entrypoint, and a `.dockerignore` that keeps
+   secrets/junk out of the image.
 
 ## What I cut, and why
 
@@ -66,8 +89,9 @@ Conscious omissions for the ~2h timebox (not "solved"):
   behind a load balancer (needs Redis).
 - **Second-model / NLI grounding verifier** — the deterministic threshold + strict
   prompt is enough for the timebox; a verifier is a "with more time" item.
-- **Observability** (metrics, tracing, structured logs), **caching**, **retries/
-  circuit-breaker** around the LLM, **CORS** (no browser cross-origin need yet).
+- **Observability** (metrics, tracing, structured logs), **caching**, a
+  **circuit-breaker** around the LLM (bounded retries are in, breaker is not),
+  **CORS** (no browser cross-origin need yet).
 - **Threshold tuning against a labelled set** — the default is a reasoned starting
   value, not an evaluated one.
 
