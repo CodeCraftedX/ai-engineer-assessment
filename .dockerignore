@@ -1,0 +1,15 @@
+# Never bake secrets, VCS, local envs, or personal notes into the image.
+.env
+.git
+.gitignore
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+.vscode/
+PROJECT_INFO.md
+*.egg-info/
+build/
+dist/

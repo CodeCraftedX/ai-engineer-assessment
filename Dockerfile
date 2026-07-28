@@ -1,7 +1,10 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install the package first (better layer caching); deps come from pyproject.
+COPY pyproject.toml ./
+COPY src ./src
+RUN pip install --no-cache-dir .
+# Then the rest (data/, etc.)
 COPY . .
 EXPOSE 5000
-CMD ["python", "app.py"]
+CMD ["python", "-m", "lumen_qa"]
