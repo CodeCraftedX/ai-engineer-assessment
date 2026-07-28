@@ -9,6 +9,8 @@ a value calibrated for the fake embedding (production default lives in app.py).
 
 import os
 
+import numpy as np
+
 import fake_llm
 import llm
 
@@ -155,3 +157,52 @@ def test_sources_are_real_kb_filenames(client):
     r = client.post("/ask", json={"question": "How long is the return window?"})
     for src in r.get_json()["sources"]:
         assert src in kb
+
+
+# --- Production-hardening paths --------------------------------------------
+
+# Chunking Issues: an oversized paragraph is split into overlapping windows.
+def test_chunking_splits_large_docs_with_overlap():
+    text = "A" * 400 + "\n\n" + "B" * 3000
+    chunks = rag.chunk_documents([("big.md", text)], max_chars=1000, overlap=100)
+    assert all(c.source == "big.md" for c in chunks)
+    b_windows = [c.text for c in chunks if c.text.startswith("B")]
+    assert len(b_windows) >= 3  # 3000 chars / (1000-100) step
+    # consecutive windows overlap (share the 100-char boundary region)
+    assert b_windows[0][-100:] == b_windows[1][:100]
+
+
+# Embedding Drift: a query embedded at a different dimension fails loud, not silent.
+def test_search_rejects_dimension_mismatch():
+    idx = rag.build_index([("a.md", "hello world")], fake_llm.fake_embed)
+    with pytest.raises(ValueError):
+        idx.search(np.zeros(3, dtype=np.float32), top_k=1)
+
+
+# Context Overflow: total context is capped, keeping best-first.
+def test_context_budget_trims_chunks():
+    seen = {}
+
+    def capturing_complete(system, user):
+        seen["ctx"] = user
+        return "ok"
+
+    docs = [(f"d{i}.md", "return window policy " * 40) for i in range(5)]
+    idx = rag.build_index(docs, fake_llm.fake_embed)
+    answer, sources = rag.answer_question(
+        "return window policy", idx, fake_llm.fake_embed, capturing_complete,
+        threshold=0.0, top_k=5, citation_ratio=0.0, max_context_chars=300,
+    )
+    assert answer == "ok"
+    assert len(sources) == 1  # only the first chunk fit the 300-char budget
+    assert len(seen["ctx"]) < 1500  # far below all 5 chunks concatenated
+
+
+# Stale Data / Embedding Drift observability: /health exposes provenance.
+def test_health_exposes_index_provenance(client):
+    body = client.get("/health").get_json()
+    for key in ("embed_model", "embedding_dim", "kb_fingerprint",
+                "chunks_indexed", "index_built_at"):
+        assert key in body
+    assert body["chunks_indexed"] == 6
+    assert body["embedding_dim"] > 0
