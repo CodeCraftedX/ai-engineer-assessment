@@ -26,7 +26,9 @@ API_KEY = os.environ.get("LLM_API_KEY", "")
 EMBED_MODEL = os.environ.get("LLM_EMBED_MODEL", "text-embedding-3-small")
 CHAT_MODEL = os.environ.get("LLM_CHAT_MODEL", "gpt-4o-mini")
 # Retry transient provider failures (timeouts, 5xx, 429) with exponential backoff.
-MAX_RETRIES = int(os.environ.get("LLM_MAX_RETRIES", "2"))
+# Clamp ≥0: a negative value would empty the retry loop and turn the final raise
+# into `raise None`, masking the real error.
+MAX_RETRIES = max(0, int(os.environ.get("LLM_MAX_RETRIES", "2")))
 
 _HEADERS = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
 
