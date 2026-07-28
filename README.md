@@ -54,6 +54,22 @@ So we can run your submission consistently, please have `POST /ask` accept
 - `Dockerfile` / `docker-compose.yml` — so it runs identically anywhere.
 - `DECISIONS.md` — **please fill this in** (see below).
 
+## Project layout
+
+```
+src/lumen_qa/       # the package
+  app.py            # Flask application factory (create_app) + routes  (thin controller)
+  rag.py            # chunk / index / retrieve / guardrail / grounded answer  (core logic)
+  llm.py            # OpenAI-compatible embed/complete wrapper (+ retries)
+  kb.py             # KB loading + fingerprint
+  config.py         # env-driven Config dataclass
+  __main__.py       # `python -m lumen_qa` entrypoint
+wsgi.py             # `gunicorn wsgi:app` entrypoint
+tests/              # pytest suite + conftest + offline fake LLM
+scripts/serve_fake.py   # run offline (no API key) for smoke_test.py
+data/               # the six-article knowledge base
+```
+
 ## Running it
 
 **Use your own model and API key** — pick whatever provider you like (OpenAI, Anthropic,
@@ -72,8 +88,8 @@ docker compose up --build          # option A: Docker
 ```
 or
 ```bash
-pip install -r requirements.txt    # option B: local Python
-python app.py
+pip install -r requirements.txt    # option B: local Python (installs the lumen-qa package)
+python -m lumen_qa                  # or: lumen-qa  (console script) / gunicorn wsgi:app
 ```
 
 Sanity-check it:
