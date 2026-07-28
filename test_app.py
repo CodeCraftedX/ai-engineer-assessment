@@ -172,6 +172,13 @@ def test_chunking_splits_large_docs_with_overlap():
     assert b_windows[0][-100:] == b_windows[1][:100]
 
 
+# Chunking Issues (misconfig): overlap >= max_chars must not explode into ~len(text)
+# windows — the clamp keeps step >= 1 window worth of progress.
+def test_chunking_overlap_clamped_when_misconfigured():
+    chunks = rag.chunk_documents([("big.md", "C" * 3000)], max_chars=1000, overlap=5000)
+    assert len(chunks) < 20  # not thousands of 1-char-step windows
+
+
 # Embedding Drift: a query embedded at a different dimension fails loud, not silent.
 def test_search_rejects_dimension_mismatch():
     idx = rag.build_index([("a.md", "hello world")], fake_llm.fake_embed)

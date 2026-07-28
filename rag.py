@@ -99,7 +99,10 @@ def _windows(text: str, max_chars: int, overlap: int) -> list[str]:
     """
     if len(text) <= max_chars:
         return [text]
-    step = max(1, max_chars - overlap)
+    # Clamp overlap to at most half of max_chars: otherwise step shrinks toward 1
+    # and a long doc explodes into ~len(text) near-identical windows.
+    overlap = min(max(0, overlap), max_chars // 2)
+    step = max_chars - overlap
     out = [text[i:i + max_chars] for i in range(0, len(text), step)]
     return [w for w in out if w.strip()]
 
